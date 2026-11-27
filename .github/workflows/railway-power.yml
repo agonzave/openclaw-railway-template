@@ -1,0 +1,89 @@
+name: Railway Power (manual up/down)
+
+# Enciende o apaga el servicio de Railway a mano. No dispara webhooks ni tareas.
+# Úsalo para mantenimiento o para dejar el contenedor apagado cuando no hace falta.
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: 'Qué hacer con el servicio'
+        required: true
+        default: 'up'
+        type: choice
+        options:
+          - up     # encender (redeploy) y esperar a que responda
+          - down   # apagar (elimina despliegues activos)
+
+concurrency:
+  group: railway-power
+  cancel-in-progress: false
+
+jobs:
+  power:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
+      PROJECT_ID: "decec1f6-4ccb-4158-938f-a90a8053646f"
+      SERVICE_ID: "ef6b5897-c616-48ee-be1f-f0d77d9c3e12"
+      ENV_ID: "59722f34-6a1f-4904-a008-cd7465552df5"
+      BASE_URL: "https://openclaw-railway-template-production-4cb2.up.railway.app"
+      INPUT_ACTION: ${{ github.event.inputs.action }}
+    steps:
+      - name: Encender o apagar el servicio
+        shell: bash
+        run: |
+          set -uo pipefail
+          API="https://backboard.railway.com/graphql/v2"
+          api() {
+            curl -sS -H "Project-Access-Token: $RAILWAY_API_TOKEN" \
+              -H "Content-Type: application/json" -d "$1" "$API"
+          }
+          has_errors() { echo "$1" | jq -e '.errors != null' >/dev/null; }
+
+          down_service() {
+            RESP=$(api "$(jq -n --arg p "$PROJECT_ID" --arg e "$ENV_ID" --arg s "$SERVICE_ID" \
+              '{query: "query($input: DeploymentListInput!) { deployments(first: 5, input: $input) { edges { node { id status } } } }",
+                variables: {input: {projectId: $p, environmentId: $e, serviceId: $s}}}')")
+            if has_errors "$RESP"; then echo "Error listando despliegues: $RESP"; return 1; fi
+            FOUND=0
+            while read -r ID ST; do
+              [ -z "$ID" ] && continue
+              case "$ST" in SUCCESS|INITIALIZING|BUILDING|DEPLOYING|QUEUED|WAITING) ;; *) continue ;; esac
+              FOUND=1
+              R=$(api "$(jq -n --arg id "$ID" \
+                '{query: "mutation($id: String!) { deploymentRemove(id: $id) }", variables: {id: $id}}')")
+              echo "deploymentRemove $ID ($ST): $(has_errors "$R" && echo FALLO || echo OK)"
+            done < <(echo "$RESP" | jq -r '.data.deployments.edges[].node | "\(.id) \(.status)"')
+            if [ "$FOUND" -eq 0 ]; then echo "No había despliegues activos: el servicio ya estaba apagado"; fi
+            echo "Servicio apagado"
+          }
+
+          up_service() {
+            RESP=$(api "$(jq -n --arg e "$ENV_ID" --arg s "$SERVICE_ID" \
+              '{query: "mutation($e: String!, $s: String!) { serviceInstanceRedeploy(environmentId: $e, serviceId: $s) }",
+                variables: {e: $e, s: $s}}')")
+            if has_errors "$RESP"; then echo "Error encendiendo: $RESP"; return 1; fi
+            echo "Servicio encendiendo"
+          }
+
+          # Espera a que el servicio responda. 404 y 502-504 no cuentan como listo.
+          wait_healthy() {
+            for _ in $(seq 1 60); do
+              code=$(curl -s -o /dev/null -w "%{http_code}" "$BASE_URL/" || echo 000)
+              case "$code" in
+                000|404|502|503|504) sleep 15 ;;
+                *) echo "Servicio responde: HTTP $code"; return 0 ;;
+              esac
+            done
+            echo "El servicio no respondió a tiempo"; return 1
+          }
+
+          if [ "$INPUT_ACTION" = "down" ]; then
+            down_service; exit $?
+          fi
+
+          up_service || exit 1
+          wait_healthy || exit 1
+          echo "Listo: el servicio está encendido."
