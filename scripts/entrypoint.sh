@@ -40,4 +40,10 @@ cp "$APP_DIR/workspace-templates/hooks/claude-code/AGENTS.md" "$WORKSPACE_DIR/ho
 # 3) openclaw.json patches (hook path, optional primary model). Non-fatal.
 node "$APP_DIR/scripts/patch-openclaw-config.js" || echo "[entrypoint] WARNING: openclaw.json patch failed"
 
+# 4) Persistir logs de OpenClaw en el volumen. /tmp se borra en cada redeploy;
+#    /data no. Copia cada 60 s; el último minuto antes de apagar puede faltar.
+HOOK_LOG_DIR="$DATA_DIR/hook-logs"
+mkdir -p "$HOOK_LOG_DIR"
+( while sleep 60; do cp -u /tmp/openclaw/*.log "$HOOK_LOG_DIR/" 2>/dev/null; done ) &
+
 exec "$@"

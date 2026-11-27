@@ -37,8 +37,11 @@ jobs:
       BASE_URL: "https://openclaw-railway-template-production-4cb2.up.railway.app"
       EVENT: ${{ github.event_name }}
       INPUT_ACTION: ${{ github.event.inputs.action }}
-      # Minutos de espera tras los hooks antes de apagar. Ajustable sin tocar el código.
-      HOOK_GRACE_MIN: "10"
+      # Minutos de espera tras los hooks antes de apagar. Los jobs ahora usan Claude Code y búsqueda web.
+      HOOK_GRACE_MIN: "20"
+      # Mensajes que recibe Cronos. Le piden ejecutar Claude Code CLI desde exec.
+      MSG_ETF: 'ANALISIS ETF. Usa Claude Code CLI: crea la carpeta /data/.openclaw/workspace/projects/etf con mkdir -p, entra en ella y ejecuta con exec: claude -p "Haz el analisis del ETF del dia con fuentes recientes y un resumen claro" --allowedTools "WebSearch,WebFetch,Bash,Read,Write" --output-format text. Envia el resultado final por Telegram.'
+      MSG_TECHNEWS: 'TECH_NEWS. Usa Claude Code CLI: crea la carpeta /data/.openclaw/workspace/projects/technews con mkdir -p, entra en ella y ejecuta con exec: claude -p "Busca las noticias tecnologicas mas importantes del dia y resumelas con enlaces" --allowedTools "WebSearch,WebFetch,Bash,Read,Write" --output-format text. Envia el resultado final por Telegram.'
     steps:
       - name: Encender, esperar, disparar hooks, dar tiempo y apagar
         shell: bash
@@ -89,14 +92,16 @@ jobs:
             echo "El servicio no respondió a tiempo"; return 1
           }
 
-          # POST a un hook con reintentos. No imprime el token.
+          # POST a un hook con reintentos. El cuerpo se construye con jq para
+          # que los mensajes con comillas no rompan el JSON. No imprime el token.
           post_hook() {
-            local path="$1" msg="$2" code
+            local path="$1" msg="$2" code body
+            body=$(jq -n --arg m "$msg" '{source: "cron-job.org", message: $m}')
             for _ in 1 2 3 4 5; do
               code=$(curl -s -o /tmp/hook_resp.txt -w "%{http_code}" -X POST "$BASE_URL$path" \
                 -H "Authorization: Bearer $OPENCLAW_HOOK_TOKEN" \
                 -H "Content-Type: application/json" \
-                -d "{\"source\": \"cron-job.org\", \"message\": \"$msg\"}")
+                -d "$body")
               echo "POST $path -> HTTP $code"
               echo "respuesta: $(head -c 300 /tmp/hook_resp.txt | tr -d '\r')"
               if [ "$code" -ge 200 ] && [ "$code" -lt 300 ]; then return 0; fi
@@ -125,11 +130,11 @@ jobs:
           fi
 
           FAIL=0
-          post_hook "/hooks/fte" "ANALISIS ETF" || FAIL=1
-          post_hook "/hooks/technews" "TECH_NEWS" || FAIL=1
+          post_hook "/hooks/fte" "$MSG_ETF" || FAIL=1
+          post_hook "/hooks/technews" "$MSG_TECHNEWS" || FAIL=1
 
           # Tiempo de gracia: el hook responde 200 al aceptar la tarea; el análisis
-          # y el envío a Telegram corren después. No apagar antes.
+          # con Claude Code y el envío a Telegram corren después. No apagar antes.
           echo "Esperando ${HOOK_GRACE_MIN} min para que terminen los jobs antes de apagar"
           sleep $(( HOOK_GRACE_MIN * 60 ))
 
