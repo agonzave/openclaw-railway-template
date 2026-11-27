@@ -1,8 +1,10 @@
 name: Railway Hook Jobs (Mon/Thu 08:00 COT)
 
-# Enciende el servicio lunes y jueves a las 07:00 COT, dispara los dos jobs
-# a las 08:00 COT, espera un tiempo de gracia para que terminen (el hook
-# responde 200 al aceptar la tarea, el análisis corre después) y lo apaga.
+# Lunes y jueves:
+#  1) Claude Code (CLI) investiga en el runner de GitHub, sin servicio encendido.
+#  2) Enciende el servicio de Railway y espera a que responda.
+#  3) A las 08:00 COT envía el informe a los hooks para que Cronos lo entregue por Telegram.
+#  4) Tiempo de gracia y apagado.
 #
 # Cron en UTC: 07:00 COT = 12:00 UTC, 08:00 COT = 13:00 UTC.
 
@@ -17,7 +19,7 @@ on:
         default: 'run'
         type: choice
         options:
-          - run      # enciende, dispara hooks, espera gracia, apaga
+          - run      # investiga, enciende, envía, apaga
           - down     # solo apagar
 
 concurrency:
@@ -31,19 +33,47 @@ jobs:
     env:
       RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
       OPENCLAW_HOOK_TOKEN: ${{ secrets.OPENCLAW_HOOK_TOKEN }}
+      CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
       PROJECT_ID: "decec1f6-4ccb-4158-938f-a90a8053646f"
       SERVICE_ID: "ef6b5897-c616-48ee-be1f-f0d77d9c3e12"
       ENV_ID: "59722f34-6a1f-4904-a008-cd7465552df5"
       BASE_URL: "https://openclaw-railway-template-production-4cb2.up.railway.app"
       EVENT: ${{ github.event_name }}
       INPUT_ACTION: ${{ github.event.inputs.action }}
-      # Minutos de espera tras los hooks antes de apagar. Los jobs ahora usan Claude Code y búsqueda web.
-      HOOK_GRACE_MIN: "20"
-      # Mensajes que recibe Cronos. Le piden ejecutar Claude Code CLI desde exec.
-      MSG_ETF: 'ANALISIS ETF. Ejecuta exactamente este comando con exec y envia por Telegram solo su salida, sin agregar datos: mkdir -p /data/.openclaw/workspace/projects/etf && cd /data/.openclaw/workspace/projects/etf && claude -p "Haz el analisis del ETF del dia con fuentes web recientes, con enlaces y precios con su fecha" --allowedTools "WebSearch,WebFetch,Bash,Read,Write" --output-format text > resultado.md && cat resultado.md. Si exec falla, di el error exacto y no inventes datos.'
-      MSG_TECHNEWS: 'TECH_NEWS. Ejecuta exactamente este comando con exec y envia por Telegram solo su salida, sin agregar datos: mkdir -p /data/.openclaw/workspace/projects/technews && cd /data/.openclaw/workspace/projects/technews && claude -p "Busca las noticias tecnologicas mas importantes del dia y resumelas con enlaces" --allowedTools "WebSearch,WebFetch,Bash,Read,Write" --output-format text > resultado.md && cat resultado.md. Si exec falla, di el error exacto y no inventes datos.'
+      HOOK_GRACE_MIN: "10"
+      CLAUDE_CODE_VERSION: "2.1.332"
+      PROMPT_ETF: "Haz el analisis del ETF del dia con fuentes web recientes. Incluye precios con su fecha y enlaces a las fuentes. Si no puedes verificar un dato, dilo."
+      PROMPT_TECH: "Busca las noticias de tecnologia e IA mas importantes de las ultimas 24 horas y resumelas con enlaces. Si no puedes verificar un dato, dilo."
+      PREFIX_ETF: "ANALISIS ETF. Entrega el siguiente informe por Telegram tal cual, sin cambiarlo ni agregar datos:"
+      PREFIX_TECH: "TECH_NEWS. Entrega el siguiente resumen por Telegram tal cual, sin cambiarlo ni agregar datos:"
     steps:
-      - name: Encender, esperar, disparar hooks, dar tiempo y apagar
+      - name: Instalar Claude Code CLI
+        if: ${{ github.event.inputs.action != 'down' }}
+        run: npm install -g @anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}
+
+      - name: Investigar con Claude Code (sin servicio encendido)
+        if: ${{ github.event.inputs.action != 'down' }}
+        shell: bash
+        run: |
+          set -uo pipefail
+          # Si Claude falla, se registra el error y el job sigue; el hook recibe el aviso
+          # en vez de un informe inventado.
+          research() {
+            local prompt="$1" out="$2"
+            if timeout 900 claude -p "$prompt" --allowedTools "WebSearch,WebFetch" \
+                 --output-format text > "$out" 2>/tmp/claude_err.txt && [ -s "$out" ]; then
+              echo "Claude OK: $out ($(wc -c < "$out") bytes)"
+            else
+              echo "Claude FALLO para $out: $(head -c 300 /tmp/claude_err.txt)"
+              echo "No se pudo generar el informe: Claude Code no respondio correctamente." > "$out"
+            fi
+          }
+          research "$PROMPT_ETF" /tmp/etf.md
+          research "$PROMPT_TECH" /tmp/technews.md
+          echo "--- etf.md"; head -5 /tmp/etf.md
+          echo "--- technews.md"; head -5 /tmp/technews.md
+
+      - name: Encender, enviar hooks, dar tiempo y apagar
         shell: bash
         run: |
           set -uo pipefail
@@ -54,7 +84,6 @@ jobs:
           }
           has_errors() { echo "$1" | jq -e '.errors != null' >/dev/null; }
 
-          # Apagar: elimina los despliegues activos (equivale a `railway down`)
           down_service() {
             RESP=$(api "$(jq -n --arg p "$PROJECT_ID" --arg e "$ENV_ID" --arg s "$SERVICE_ID" \
               '{query: "query($input: DeploymentListInput!) { deployments(first: 5, input: $input) { edges { node { id status } } } }",
@@ -70,7 +99,6 @@ jobs:
             echo "Servicio apagado"
           }
 
-          # Encender: redeploy de la instancia
           up_service() {
             RESP=$(api "$(jq -n --arg e "$ENV_ID" --arg s "$SERVICE_ID" \
               '{query: "mutation($e: String!, $s: String!) { serviceInstanceRedeploy(environmentId: $e, serviceId: $s) }",
@@ -79,8 +107,6 @@ jobs:
             echo "Servicio encendiendo"
           }
 
-          # Esperar a que el servicio responda. 404 y 502-504 significan que aún
-          # no hay despliegue listo; no se aceptan como "listo".
           wait_healthy() {
             for _ in $(seq 1 60); do
               code=$(curl -s -o /dev/null -w "%{http_code}" "$BASE_URL/" || echo 000)
@@ -92,10 +118,11 @@ jobs:
             echo "El servicio no respondió a tiempo"; return 1
           }
 
-          # POST a un hook con reintentos. El cuerpo se construye con jq para
-          # que los mensajes con comillas no rompan el JSON. No imprime el token.
+          # Mensaje = prefijo + linea vacia + informe (recortado a 9000 bytes).
+          # jq construye el JSON, asi comillas y saltos de linea no lo rompen.
           post_hook() {
-            local path="$1" msg="$2" code body
+            local path="$1" prefix="$2" file="$3" msg body code
+            msg=$(printf '%s\n\n%s' "$prefix" "$(head -c 9000 "$file")")
             body=$(jq -n --arg m "$msg" '{source: "cron-job.org", message: $m}')
             for _ in 1 2 3 4 5; do
               code=$(curl -s -o /tmp/hook_resp.txt -w "%{http_code}" -X POST "$BASE_URL$path" \
@@ -114,12 +141,9 @@ jobs:
             down_service; exit $?
           fi
 
-          # Encender y esperar
           up_service || { down_service; exit 1; }
           wait_healthy || { down_service; exit 1; }
 
-          # Esperar hasta las 08:00 COT (13:00 UTC) si es una ejecución programada.
-          # En workflow_dispatch se dispara de inmediato.
           if [ "$EVENT" = "schedule" ]; then
             TARGET=$(date -u -d "$(date -u +%Y-%m-%d) 13:00:00" +%s)
             NOW=$(date -u +%s)
@@ -130,12 +154,10 @@ jobs:
           fi
 
           FAIL=0
-          post_hook "/hooks/fte" "$MSG_ETF" || FAIL=1
-          post_hook "/hooks/technews" "$MSG_TECHNEWS" || FAIL=1
+          post_hook "/hooks/fte" "$PREFIX_ETF" /tmp/etf.md || FAIL=1
+          post_hook "/hooks/technews" "$PREFIX_TECH" /tmp/technews.md || FAIL=1
 
-          # Tiempo de gracia: el hook responde 200 al aceptar la tarea; el análisis
-          # con Claude Code y el envío a Telegram corren después. No apagar antes.
-          echo "Esperando ${HOOK_GRACE_MIN} min para que terminen los jobs antes de apagar"
+          echo "Esperando ${HOOK_GRACE_MIN} min para que Cronos entregue los mensajes antes de apagar"
           sleep $(( HOOK_GRACE_MIN * 60 ))
 
           down_service
