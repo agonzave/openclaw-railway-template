@@ -112,12 +112,44 @@ The server watches `/data/.env` for changes — including ones written by the Op
 | `ANTHROPIC_TOKEN`          | AI Provider | From `claude setup-token`                                                                                                      |
 | `OPENAI_API_KEY`           | AI Provider | From [platform.openai.com](https://platform.openai.com/)                                                                       |
 | `(no env var) Codex OAuth` | AI Provider | Connected via setup UI OAuth flow (ChatGPT subscription/Codex); stored in OpenClaw auth profiles                               |
-| `GEMINI_API_KEY`           | AI Provider | From [aistudio.google.com](https://aistudio.google.com/)                                                                       |
+| `GEMINI_API_KEY`           | AI Provider | **Primary provider for this template.** From [aistudio.google.com](https://aistudio.google.com/)                                |
+| `OPENCLAW_PRIMARY_MODEL`   | AI Provider | Primary model as `provider/model`, e.g. `google/gemini-3-flash-preview`. Enforced in `openclaw.json` on each start when set      |
 | `GITHUB_TOKEN`             | GitHub      | Personal access token with `repo` scope from [github.com/settings/tokens](https://github.com/settings/tokens)                  |
 | `GITHUB_WORKSPACE_REPO`    | GitHub      | `owner/repo` (or `https://github.com/owner/repo`)                                                                              |
 | `TELEGRAM_BOT_TOKEN`       | Channels    | From [@BotFather](https://t.me/BotFather) · [full guide](https://docs.openclaw.ai/channels/telegram)                           |
 | `DISCORD_BOT_TOKEN`        | Channels    | From [Developer Portal](https://discord.com/developers/applications) · [full guide](https://docs.openclaw.ai/channels/discord) |
 | `BRAVE_API_KEY`            | Tools       | From [brave.com/search/api](https://brave.com/search/api/) — free tier available                                               |
+
+## Claude Code CLI (task delegation)
+
+The image installs [`@anthropic-ai/claude-code`](https://www.npmjs.com/package/@anthropic-ai/claude-code) globally. The orchestrator agent (Gemini by default) delegates coding, refactoring, repository analysis and code-file creation to it through `exec`, in non-interactive mode:
+
+```
+cd /data/.openclaw/workspace/projects/<project> && claude -p "<instruction>" --allowedTools "Edit,Write,Read,Bash"
+```
+
+- **Delegation rule:** `workspace-templates/hooks/claude-code/AGENTS.md` is copied to `/data/.openclaw/workspace/hooks/claude-code/AGENTS.md` on every start and registered with OpenClaw's `bootstrap-extra-files` hook. The hook only loads files named `AGENTS.md`, which is why the rule sits in its own folder instead of `hooks/bootstrap/`.
+- **Session persistence:** `scripts/entrypoint.sh` links `/data/.claude` to `~/.claude` (and `/data/.claude/claude.json` to `~/.claude.json`) on every start. Credentials survive redeploys as long as the volume is mounted at `/data`.
+- **Version:** `CLAUDE_CODE_VERSION` build arg (default `2.1.332`). Pin it for reproducible builds.
+- **Bash access:** `--allowedTools "Edit,Write,Read,Bash"` lets the CLI run arbitrary shell commands inside the container, including with env vars the container holds. Restrict it if that is too broad.
+
+### One-time login (SSH into Railway)
+
+After the first deploy, and after completing onboarding in the setup UI:
+
+```bash
+railway ssh                          # opens a shell in the service container
+claude auth login --claudeai         # open the printed URL in a browser, paste the code back
+claude auth status --text            # expect: logged in
+ls -l ~/.claude ~/.claude.json       # both should be symlinks into /data
+ls -la /data/.claude                 # .credentials.json should be here
+```
+
+Then redeploy the service once and check again. The session must survive:
+
+```bash
+railway ssh -- claude auth status --text
+```
 
 ## Architecture
 
