@@ -40,8 +40,8 @@ jobs:
       # Minutos de espera tras los hooks antes de apagar. Los jobs ahora usan Claude Code y búsqueda web.
       HOOK_GRACE_MIN: "20"
       # Mensajes que recibe Cronos. Le piden ejecutar Claude Code CLI desde exec.
-      MSG_ETF: 'ANALISIS ETF. Usa Claude Code CLI: crea la carpeta /data/.openclaw/workspace/projects/etf con mkdir -p, entra en ella y ejecuta con exec: claude -p "Haz el analisis del ETF del dia con fuentes recientes y un resumen claro" --allowedTools "WebSearch,WebFetch,Bash,Read,Write" --output-format text. Envia el resultado final por Telegram.'
-      MSG_TECHNEWS: 'TECH_NEWS. Usa Claude Code CLI: crea la carpeta /data/.openclaw/workspace/projects/technews con mkdir -p, entra en ella y ejecuta con exec: claude -p "Busca las noticias tecnologicas mas importantes del dia y resumelas con enlaces" --allowedTools "WebSearch,WebFetch,Bash,Read,Write" --output-format text. Envia el resultado final por Telegram.'
+      MSG_ETF: 'ANALISIS ETF. Ejecuta exactamente este comando con exec y envia por Telegram solo su salida, sin agregar datos: mkdir -p /data/.openclaw/workspace/projects/etf && cd /data/.openclaw/workspace/projects/etf && claude -p "Haz el analisis del ETF del dia con fuentes web recientes, con enlaces y precios con su fecha" --allowedTools "WebSearch,WebFetch,Bash,Read,Write" --output-format text > resultado.md && cat resultado.md. Si exec falla, di el error exacto y no inventes datos.'
+      MSG_TECHNEWS: 'TECH_NEWS. Ejecuta exactamente este comando con exec y envia por Telegram solo su salida, sin agregar datos: mkdir -p /data/.openclaw/workspace/projects/technews && cd /data/.openclaw/workspace/projects/technews && claude -p "Busca las noticias tecnologicas mas importantes del dia y resumelas con enlaces" --allowedTools "WebSearch,WebFetch,Bash,Read,Write" --output-format text > resultado.md && cat resultado.md. Si exec falla, di el error exacto y no inventes datos.'
     steps:
       - name: Encender, esperar, disparar hooks, dar tiempo y apagar
         shell: bash
