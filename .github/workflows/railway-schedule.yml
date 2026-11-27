@@ -1,12 +1,10 @@
 name: Railway Hook Jobs (Mon/Thu 08:00 COT)
 
 # Enciende el servicio lunes y jueves a las 07:00 COT, dispara los dos jobs
-# a las 08:00 COT y lo apaga al terminar. Fuera de esas ventanas el servicio
-# queda apagado (sin consumo de RAM).
+# a las 08:00 COT, espera un tiempo de gracia para que terminen (el hook
+# responde 200 al aceptar la tarea, el análisis corre después) y lo apaga.
 #
 # Cron en UTC: 07:00 COT = 12:00 UTC, 08:00 COT = 13:00 UTC.
-# Los `schedule` de GitHub pueden retrasarse; si la ejecución arranca tarde,
-# los hooks se disparan en cuanto el servicio responde.
 
 on:
   schedule:
@@ -19,7 +17,7 @@ on:
         default: 'run'
         type: choice
         options:
-          - run      # enciende, dispara hooks ya, apaga
+          - run      # enciende, dispara hooks, espera gracia, apaga
           - down     # solo apagar
 
 concurrency:
@@ -29,7 +27,7 @@ concurrency:
 jobs:
   hook-jobs:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 150
     env:
       RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
       OPENCLAW_HOOK_TOKEN: ${{ secrets.OPENCLAW_HOOK_TOKEN }}
@@ -39,8 +37,10 @@ jobs:
       BASE_URL: "https://openclaw-railway-template-production-4cb2.up.railway.app"
       EVENT: ${{ github.event_name }}
       INPUT_ACTION: ${{ github.event.inputs.action }}
+      # Minutos de espera tras los hooks antes de apagar. Ajustable sin tocar el código.
+      HOOK_GRACE_MIN: "25"
     steps:
-      - name: Encender, esperar, disparar hooks y apagar
+      - name: Encender, esperar, disparar hooks, dar tiempo y apagar
         shell: bash
         run: |
           set -uo pipefail
@@ -76,12 +76,13 @@ jobs:
             echo "Servicio encendiendo"
           }
 
-          # Esperar a que el servicio responda (no 000/502/503/504)
+          # Esperar a que el servicio responda. 404 y 502-504 significan que aún
+          # no hay despliegue listo; no se aceptan como "listo".
           wait_healthy() {
             for _ in $(seq 1 60); do
               code=$(curl -s -o /dev/null -w "%{http_code}" "$BASE_URL/" || echo 000)
               case "$code" in
-                000|502|503|504) sleep 15 ;;
+                000|404|502|503|504) sleep 15 ;;
                 *) echo "Servicio responde: HTTP $code"; return 0 ;;
               esac
             done
@@ -91,12 +92,13 @@ jobs:
           # POST a un hook con reintentos. No imprime el token.
           post_hook() {
             local path="$1" msg="$2" code
-            for _ in 1 2 3; do
+            for _ in 1 2 3 4 5; do
               code=$(curl -s -o /tmp/hook_resp.txt -w "%{http_code}" -X POST "$BASE_URL$path" \
                 -H "Authorization: Bearer $OPENCLAW_HOOK_TOKEN" \
                 -H "Content-Type: application/json" \
                 -d "{\"source\": \"cron-job.org\", \"message\": \"$msg\"}")
               echo "POST $path -> HTTP $code"
+              echo "respuesta: $(head -c 300 /tmp/hook_resp.txt | tr -d '\r')"
               if [ "$code" -ge 200 ] && [ "$code" -lt 300 ]; then return 0; fi
               sleep 30
             done
@@ -125,6 +127,11 @@ jobs:
           FAIL=0
           post_hook "/hooks/fte" "ANALISIS ETF" || FAIL=1
           post_hook "/hooks/technews" "TECH_NEWS" || FAIL=1
+
+          # Tiempo de gracia: el hook responde 200 al aceptar la tarea; el análisis
+          # y el envío a Telegram corren después. No apagar antes.
+          echo "Esperando ${HOOK_GRACE_MIN} min para que terminen los jobs antes de apagar"
+          sleep $(( HOOK_GRACE_MIN * 60 ))
 
           down_service
           exit $FAIL
