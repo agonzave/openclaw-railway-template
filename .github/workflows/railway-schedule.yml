@@ -1,109 +1,130 @@
-name: Railway Nightly Schedule
+name: Railway Hook Jobs (Mon/Thu 08:00 COT)
+
+# Enciende el servicio lunes y jueves a las 07:00 COT, dispara los dos jobs
+# a las 08:00 COT y lo apaga al terminar. Fuera de esas ventanas el servicio
+# queda apagado (sin consumo de RAM).
+#
+# Cron en UTC: 07:00 COT = 12:00 UTC, 08:00 COT = 13:00 UTC.
+# Los `schedule` de GitHub pueden retrasarse; si la ejecución arranca tarde,
+# los hooks se disparan en cuanto el servicio responde.
 
 on:
   schedule:
-    # Miércoles 7:00 AM COT (12:00 UTC) - Encender Servicio
-    - cron: '3 12 * * 3'
-    # Miércoles 5:00 PM COT (22:00 UTC) - Apagar Servicio
-    - cron: '3 22 * * 3'
+    - cron: '0 12 * * 1,4'
   workflow_dispatch:
     inputs:
       action:
-        description: 'Acción a ejecutar'
+        description: 'Qué hacer'
         required: true
-        default: 'down'
+        default: 'run'
         type: choice
         options:
-          - down
-          - redeploy
+          - run      # enciende, dispara hooks ya, apaga
+          - down     # solo apagar
+
+concurrency:
+  group: railway-hook-jobs
+  cancel-in-progress: false
 
 jobs:
-  manage-service:
+  hook-jobs:
     runs-on: ubuntu-latest
+    timeout-minutes: 120
     env:
       RAILWAY_API_TOKEN: ${{ secrets.RAILWAY_API_TOKEN }}
+      OPENCLAW_HOOK_TOKEN: ${{ secrets.OPENCLAW_HOOK_TOKEN }}
       PROJECT_ID: "decec1f6-4ccb-4158-938f-a90a8053646f"
       SERVICE_ID: "ef6b5897-c616-48ee-be1f-f0d77d9c3e12"
       ENV_ID: "59722f34-6a1f-4904-a008-cd7465552df5"
-      ACTION: ${{ github.event.schedule == '3 22 * * 3' && 'down' || (github.event.schedule == '3 12 * * 3' && 'redeploy' || github.event.inputs.action) }}
+      BASE_URL: "https://openclaw-railway-template-production-4cb2.up.railway.app"
+      EVENT: ${{ github.event_name }}
+      INPUT_ACTION: ${{ github.event.inputs.action }}
     steps:
-      - name: Ejecutar acción en Railway (${{ env.ACTION }})
+      - name: Encender, esperar, disparar hooks y apagar
+        shell: bash
         run: |
-          set -euo pipefail
+          set -uo pipefail
           API="https://backboard.railway.com/graphql/v2"
-
           api() {
-            curl -sS \
-              -H "Project-Access-Token: $RAILWAY_API_TOKEN" \
-              -H "Content-Type: application/json" \
-              -d "$1" "$API"
+            curl -sS -H "Project-Access-Token: $RAILWAY_API_TOKEN" \
+              -H "Content-Type: application/json" -d "$1" "$API"
           }
-
           has_errors() { echo "$1" | jq -e '.errors != null' >/dev/null; }
 
-          check() {
-            if has_errors "$1"; then
-              echo "Error de la API: $1"
-              exit 1
-            fi
-          }
-
-          echo "Acción: $ACTION"
-
-          if [ "$ACTION" = "down" ]; then
-            # 1) Listar los últimos despliegues del servicio
-            RESP=$(api "$(jq -n \
-              --arg p "$PROJECT_ID" --arg e "$ENV_ID" --arg s "$SERVICE_ID" \
+          # Apagar: elimina los despliegues activos (equivale a `railway down`)
+          down_service() {
+            RESP=$(api "$(jq -n --arg p "$PROJECT_ID" --arg e "$ENV_ID" --arg s "$SERVICE_ID" \
               '{query: "query($input: DeploymentListInput!) { deployments(first: 5, input: $input) { edges { node { id status } } } }",
                 variables: {input: {projectId: $p, environmentId: $e, serviceId: $s}}}')")
-            check "$RESP"
-
-            LIST=$(echo "$RESP" | jq -r '.data.deployments.edges[].node | "\(.id) \(.status)"')
-            echo "Últimos despliegues:"
-            echo "$LIST"
-
-            if [ -z "$LIST" ]; then
-              echo "No se encontró ningún despliegue"
-              exit 1
-            fi
-
-            ATTEMPTED=0
-            FAILED=0
-
-            # 2) Eliminar (equivale a `railway down`) los despliegues activos o en progreso
-            while read -r ID ST; do
+            if has_errors "$RESP"; then echo "Error listando despliegues: $RESP"; return 1; fi
+            echo "$RESP" | jq -r '.data.deployments.edges[].node | "\(.id) \(.status)"' | while read -r ID ST; do
               [ -z "$ID" ] && continue
-              case "$ST" in
-                SUCCESS|INITIALIZING|BUILDING|DEPLOYING|QUEUED|WAITING)
-                  ;;
-                *)
-                  echo "Omitido $ID (estado: $ST)"
-                  continue ;;
-              esac
-
-              ATTEMPTED=$((ATTEMPTED + 1))
+              case "$ST" in SUCCESS|INITIALIZING|BUILDING|DEPLOYING|QUEUED|WAITING) ;; *) continue ;; esac
               R=$(api "$(jq -n --arg id "$ID" \
                 '{query: "mutation($id: String!) { deploymentRemove(id: $id) }", variables: {id: $id}}')")
-              if has_errors "$R"; then
-                echo "Falló deploymentRemove en $ID ($ST): $R"
-                FAILED=$((FAILED + 1))
-              else
-                echo "deploymentRemove OK en $ID ($ST)"
-              fi
-            done <<< "$LIST"
-
-            if [ "$ATTEMPTED" -eq 0 ]; then
-              echo "No hay despliegues activos: el servicio ya está apagado"
-            elif [ "$FAILED" -eq "$ATTEMPTED" ]; then
-              echo "No se pudo apagar ningún despliegue"
-              exit 1
-            fi
+              echo "deploymentRemove $ID ($ST): $(has_errors "$R" && echo FALLO || echo OK)"
+            done
             echo "Servicio apagado"
+          }
 
-          else
+          # Encender: redeploy de la instancia
+          up_service() {
             RESP=$(api "$(jq -n --arg e "$ENV_ID" --arg s "$SERVICE_ID" \
               '{query: "mutation($e: String!, $s: String!) { serviceInstanceRedeploy(environmentId: $e, serviceId: $s) }",
                 variables: {e: $e, s: $s}}')")
-            check "$RESP"
-            echo "Servicio encendido: $RESP"
+            if has_errors "$RESP"; then echo "Error encendiendo: $RESP"; return 1; fi
+            echo "Servicio encendiendo"
+          }
+
+          # Esperar a que el servicio responda (no 000/502/503/504)
+          wait_healthy() {
+            for _ in $(seq 1 60); do
+              code=$(curl -s -o /dev/null -w "%{http_code}" "$BASE_URL/" || echo 000)
+              case "$code" in
+                000|502|503|504) sleep 15 ;;
+                *) echo "Servicio responde: HTTP $code"; return 0 ;;
+              esac
+            done
+            echo "El servicio no respondió a tiempo"; return 1
+          }
+
+          # POST a un hook con reintentos. No imprime el token.
+          post_hook() {
+            local path="$1" msg="$2" code
+            for _ in 1 2 3; do
+              code=$(curl -s -o /tmp/hook_resp.txt -w "%{http_code}" -X POST "$BASE_URL$path" \
+                -H "Authorization: Bearer $OPENCLAW_HOOK_TOKEN" \
+                -H "Content-Type: application/json" \
+                -d "{\"source\": \"cron-job.org\", \"message\": \"$msg\"}")
+              echo "POST $path -> HTTP $code"
+              if [ "$code" -ge 200 ] && [ "$code" -lt 300 ]; then return 0; fi
+              sleep 30
+            done
+            echo "Falló $path"; return 1
+          }
+
+          if [ "$INPUT_ACTION" = "down" ]; then
+            down_service; exit $?
           fi
+
+          # Encender y esperar
+          up_service || { down_service; exit 1; }
+          wait_healthy || { down_service; exit 1; }
+
+          # Esperar hasta las 08:00 COT (13:00 UTC) si es una ejecución programada.
+          # En workflow_dispatch se dispara de inmediato.
+          if [ "$EVENT" = "schedule" ]; then
+            TARGET=$(date -u -d "$(date -u +%Y-%m-%d) 13:00:00" +%s)
+            NOW=$(date -u +%s)
+            if [ "$NOW" -lt "$TARGET" ]; then
+              echo "Esperando $(( TARGET - NOW )) s hasta las 08:00 COT"
+              sleep $(( TARGET - NOW ))
+            fi
+          fi
+
+          FAIL=0
+          post_hook "/hooks/fte" "ANALISIS ETF" || FAIL=1
+          post_hook "/hooks/technews" "TECH_NEWS" || FAIL=1
+
+          down_service
+          exit $FAIL
