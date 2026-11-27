@@ -129,7 +129,7 @@ cd /data/.openclaw/workspace/projects/<project> && claude -p "<instruction>" --a
 ```
 
 - **Delegation rule:** `workspace-templates/hooks/claude-code/AGENTS.md` is copied to `/data/.openclaw/workspace/hooks/claude-code/AGENTS.md` on every start and registered with OpenClaw's `bootstrap-extra-files` hook. The hook only loads files named `AGENTS.md`, which is why the rule sits in its own folder instead of `hooks/bootstrap/`.
-- **Session persistence:** `scripts/entrypoint.sh` links `/data/.claude` to `~/.claude` (and `/data/.claude/claude.json` to `~/.claude.json`) on every start. Credentials survive redeploys as long as the volume is mounted at `/data`.
+- **Session persistence:** the image sets `CLAUDE_CONFIG_DIR=/data/.claude`, so Claude Code keeps its credentials and account file on the volume (also for `railway ssh` sessions). `scripts/entrypoint.sh` also links `~/.claude` to `/data/.claude` on every start. Credentials survive redeploys as long as the volume is mounted at `/data`.
 - **Version:** `CLAUDE_CODE_VERSION` build arg (default `2.1.332`). Pin it for reproducible builds.
 - **Bash access:** `--allowedTools "Edit,Write,Read,Bash"` lets the CLI run arbitrary shell commands inside the container, including with env vars the container holds. Restrict it if that is too broad.
 
@@ -141,7 +141,7 @@ After the first deploy, and after completing onboarding in the setup UI:
 railway ssh                          # opens a shell in the service container
 claude auth login --claudeai         # open the printed URL in a browser, paste the code back
 claude auth status --text            # expect: logged in
-ls -l ~/.claude ~/.claude.json       # both should be symlinks into /data
+echo $CLAUDE_CONFIG_DIR                # expect /data/.claude
 ls -la /data/.claude                 # .credentials.json should be here
 ```
 
