@@ -38,7 +38,7 @@ jobs:
       EVENT: ${{ github.event_name }}
       INPUT_ACTION: ${{ github.event.inputs.action }}
       # Minutos de espera tras los hooks antes de apagar. Ajustable sin tocar el código.
-      HOOK_GRACE_MIN: "25"
+      HOOK_GRACE_MIN: "10"
     steps:
       - name: Encender, esperar, disparar hooks, dar tiempo y apagar
         shell: bash
