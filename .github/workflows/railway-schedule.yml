@@ -145,13 +145,11 @@ jobs:
             down_service; exit $?
           fi
 
-          # Solo encender si el Gateway no esta ya arriba. Si ya lo estaba, no se
-          # reinicia (un redeploy mataria un proceso sano) y no se apaga al final.
-          WE_STARTED=0
+          # Solo encender si el Gateway no esta ya arriba: un redeploy reiniciaria
+          # un proceso sano. El apagado al final siempre se ejecuta (ver abajo).
           if is_gateway_up; then
-            echo "Gateway ya estaba arriba; no se reinicia ni se apaga al final"
+            echo "Gateway ya estaba arriba; no se reinicia"
           else
-            WE_STARTED=1
             up_service || { down_service; exit 1; }
             wait_healthy || { down_service; exit 1; }
           fi
@@ -172,7 +170,5 @@ jobs:
           echo "Esperando ${HOOK_GRACE_MIN} min para que Cronos entregue los mensajes antes de apagar"
           sleep $(( HOOK_GRACE_MIN * 60 ))
 
-          if [ "$WE_STARTED" = "1" ]; then
-            down_service
-          fi
+          down_service
           exit $FAIL
