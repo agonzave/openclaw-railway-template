@@ -107,15 +107,19 @@ jobs:
             echo "Servicio encendiendo"
           }
 
+          # Verdadero solo si el Gateway responde "running" en /health.
+          # "/" no sirve: redirige a /login.html aunque el Gateway este caido.
+          is_gateway_up() {
+            curl -s --max-time 15 "$BASE_URL/health" \
+              | jq -e '.status == "healthy" and .gateway == "running"' >/dev/null 2>&1
+          }
+
           wait_healthy() {
             for _ in $(seq 1 60); do
-              code=$(curl -s -o /dev/null -w "%{http_code}" "$BASE_URL/" || echo 000)
-              case "$code" in
-                000|404|502|503|504) sleep 15 ;;
-                *) echo "Servicio responde: HTTP $code"; return 0 ;;
-              esac
+              if is_gateway_up; then echo "Gateway arriba en /health"; return 0; fi
+              sleep 15
             done
-            echo "El servicio no respondió a tiempo"; return 1
+            echo "El Gateway no respondió a tiempo"; return 1
           }
 
           # Mensaje = prefijo + linea vacia + informe (recortado a 9000 bytes).
@@ -141,8 +145,16 @@ jobs:
             down_service; exit $?
           fi
 
-          up_service || { down_service; exit 1; }
-          wait_healthy || { down_service; exit 1; }
+          # Solo encender si el Gateway no esta ya arriba. Si ya lo estaba, no se
+          # reinicia (un redeploy mataria un proceso sano) y no se apaga al final.
+          WE_STARTED=0
+          if is_gateway_up; then
+            echo "Gateway ya estaba arriba; no se reinicia ni se apaga al final"
+          else
+            WE_STARTED=1
+            up_service || { down_service; exit 1; }
+            wait_healthy || { down_service; exit 1; }
+          fi
 
           if [ "$EVENT" = "schedule" ]; then
             TARGET=$(date -u -d "$(date -u +%Y-%m-%d) 13:00:00" +%s)
@@ -160,5 +172,7 @@ jobs:
           echo "Esperando ${HOOK_GRACE_MIN} min para que Cronos entregue los mensajes antes de apagar"
           sleep $(( HOOK_GRACE_MIN * 60 ))
 
-          down_service
+          if [ "$WE_STARTED" = "1" ]; then
+            down_service
+          fi
           exit $FAIL
